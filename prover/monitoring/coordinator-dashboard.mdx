@@ -1,0 +1,847 @@
+---
+id: coordinator-dashboard
+sidebar_position: 2
+title: Coordinator dashboard
+description: Understand the ZisK coordinator Grafana dashboard and the
+  metrics behind each panel.
+---
+
+import Summary from '@site/src/components/Summary';
+
+<Summary>
+
+The coordinator dashboard is the operator view for distributed proving.
+It combines live coordinator state, persisted proof history, and Prometheus
+metrics so you can tell whether the coordinator is healthy, what proof is
+running now, where recent proofs spent time, and which workers or programs need
+attention.
+
+</Summary>
+
+## What the dashboard is for
+
+The dashboard is designed around four operational questions:
+
+1. Is the coordinator online and connected to workers?
+2. What proof is running right now, and is progress still moving?
+3. Are recent proofs succeeding, failing, or slowing down?
+4. If a proof fails or slows down, is the issue in the program, proof phase,
+   worker fleet, coordinator process, or history pipeline?
+
+The dashboard is not a replacement for logs. Use it to find the scope and
+direction of a problem, then use logs and job history for exact error text.
+
+The useful way to think about it is:
+
+- **Top Status** tells you whether the deployment is alive.
+- **Current Proof** tells you what the coordinator is doing at this instant.
+- **Proof Phase Progress** and **Recent Proof History** tell you what happened
+  to recent jobs.
+- **Reliability** tells you whether the system is succeeding.
+- **Proof Performance** and **Performance Trends** tell you whether it is
+  getting slower, more expensive, or imbalanced.
+- **Worker Fleet** tells you whether workers are attached and which workers
+  are producing errors.
+- **Coordinator Runtime** and **Infrastructure Health** tell you whether the
+  observability pipeline itself is healthy.
+
+## How the dashboard works
+
+The dashboard is generated from Grafonnet source and provisioned into Grafana.
+Grafana does not call the coordinator directly for every panel. It uses three
+different paths, depending on the question the panel is answering.
+
+```mermaid
+flowchart LR
+  coordinator["zisk-coordinator"]
+  workers["zisk-worker fleet"]
+  prom["Prometheus"]
+  pg["Postgres job history"]
+  grafana["Grafana dashboard"]
+
+  workers -->|"worker gRPC, phase progress, errors"| coordinator
+  coordinator -->|"GET /metrics"| prom
+  coordinator -->|"GET /api/v1/jobs/current\nGET /api/v1/workers"| grafana
+  coordinator -->|"job snapshots, phase events,\nworker errors"| pg
+  prom -->|"rates, histograms,\nheartbeats, restarts"| grafana
+  pg -->|"terminal jobs, history,\nphase durations, failures"| grafana
+```
+
+This matters because a single failure does not make every panel wrong:
+
+- If Prometheus is down, trend panels and top-row scrape status are affected,
+  but Postgres history may still be correct.
+- If Postgres is down, live Current Proof panels may still work, but Recent
+  Proof History and most history-backed performance panels will be empty.
+- If the coordinator HTTP API is unreachable, live cards and Worker Roster are
+  affected, but previously scraped Prometheus metrics and persisted history may
+  still render.
+- If the coordinator restarts, Prometheus counters may reset, but Postgres
+  history should preserve terminal jobs and mark interrupted running jobs.
+
+## Data sources
+
+The dashboard intentionally splits data across three sources. This keeps live
+state, restart-proof history, and time-series rates from being mixed together.
+
+| Source | Grafana datasource | Used for |
+|---|---|---|
+| Coordinator HTTP API | `zisk-json` | Live current proof state and live worker roster. |
+| Postgres history | `zisk-postgres` | Completed job history, phase durations, failure reasons, cost comparisons, worker error events. |
+| Prometheus | `prometheus` | Availability, counters, rates, histograms, heartbeat lag, restarts, annotations. |
+
+This split explains most empty-panel cases:
+
+- A live panel can be empty when the coordinator is idle.
+- A history panel should still show previous jobs when no proof is running.
+- A Prometheus trend can be empty if the selected time range has no scraped
+  samples or no completed proof events.
+- A Postgres panel is the source of truth for terminal jobs because it survives
+  coordinator restarts.
+
+### Live coordinator API
+
+The live API is exposed by the coordinator metrics server. The dashboard uses
+only the live routes that represent current process state:
+
+| Route | Used by | Meaning |
+|---|---|---|
+| `/metrics` | Prometheus | Prometheus text-format metrics. |
+| `/health` | probes | Lightweight liveness response. |
+| `/api/v1/jobs/current` | Current Proof cards | One-row current proof status. |
+| `/api/v1/workers` | Worker Roster | Live worker list from coordinator memory. |
+
+Historical JSON routes are compatibility routes only. The dashboard uses
+Postgres for history so previous jobs survive coordinator process restarts.
+
+### Prometheus metrics
+
+Prometheus is used for data that is naturally time-series data:
+
+| Metric family | Used for |
+|---|---|
+| `coordinator_info` | Coordinator inventory and labels. |
+| `coordinator_start_time_seconds` | Restart annotations and restart counts. |
+| `coordinator_active_jobs` | Current active proof count. |
+| `coordinator_jobs_total` | Live job outcome rates. |
+| `coordinator_job_failures_total` | Failure-rate panels with bounded reasons. |
+| `coordinator_job_duration_seconds` | Rolling proof-duration p95. |
+| `coordinator_phase_duration_seconds` | Rolling phase utilization and phase p95. |
+| `coordinator_job_executed_steps_total` | Executed cycles rate by program. |
+| `coordinator_workers_connected` | Worker attachment count. |
+| `coordinator_worker_heartbeat_lag_seconds` | Worker freshness. |
+| `coordinator_worker_jobs_total` | Worker assignment distribution. |
+| `coordinator_worker_errors_total` | Worker-scoped failure counters. |
+
+The dashboard avoids high-cardinality Prometheus labels such as raw `job_id`.
+Job-level drill-down belongs in Postgres.
+
+### Postgres history
+
+Postgres is used for job-level history:
+
+- terminal job summaries
+- phase events
+- worker assignments
+- worker error events
+- program performance rollups
+- coordinator restart reconciliation
+
+When job history is enabled, the coordinator writes lifecycle events and
+snapshots through an async history writer. If that writer drops events, the
+live coordinator can still be healthy while historical panels become incomplete.
+That is why the Infrastructure Health section includes queue and drop panels.
+
+## Opening the dashboard
+
+There are two common ways to run the dashboard locally:
+
+- Full Docker stack: coordinator, workers, Postgres, Prometheus, and Grafana
+  all run in Docker.
+- Local observability stack: the coordinator runs on your host, while
+  Postgres, Prometheus, and Grafana run in Docker.
+
+The local observability stack is the usual development path when you are
+working on the coordinator binary directly.
+
+In the local observability stack, open:
+
+```text
+http://127.0.0.1:3001/d/zisk-dev/zisk-coordinator-v0-18
+```
+
+The dashboard UID is `zisk-dev`. Production deployments may expose Grafana on a
+different host or port, but the dashboard and datasource UIDs should remain
+stable.
+
+The dashboard JSON is environment-neutral. Runtime URLs are provided by Grafana
+provisioning:
+
+| Setting | Purpose |
+|---|---|
+| `ZISK_PROMETHEUS_URL` | Prometheus datasource endpoint. |
+| `ZISK_COORDINATOR_API_URL` | Coordinator HTTP API endpoint for live JSON panels. |
+| `ZISK_SCRAPE_TOKEN` | Bearer token shared by Grafana and Prometheus for coordinator scraping. |
+| `zisk-postgres` datasource settings | Postgres history connection. |
+
+Do not fix dashboard connectivity by editing Grafana's SQLite database. That
+only changes local state and will not survive provisioning.
+
+## Run it locally
+
+Run these commands from the ZisK source repository, not from this docs
+repository.
+
+The recommended development path is:
+
+1. Build the coordinator.
+2. Start the local observability support stack.
+3. Start the host-running coordinator with the same scrape token.
+4. Run one or more proof jobs.
+5. Check the dashboard and smoke/render checks.
+
+### Prerequisites
+
+You need:
+
+- Docker or Docker Desktop.
+- A built coordinator binary.
+- The observability branch or a ZisK version that includes the coordinator
+  dashboard files.
+- A scrape token shared by the coordinator, Prometheus, and Grafana.
+- A Postgres password for the local compose stack.
+
+The files involved in the local path are:
+
+| File | Role |
+|---|---|
+| `distributed/deploy/docker/compose.local.yaml` | Runs local Postgres, Prometheus, and Grafana. |
+| `distributed/deploy/docker/.env` | Tells the local stack which host coordinator to scrape. |
+| `distributed/deploy/docker/.zisk-scrape-token` | Token shared by coordinator, Prometheus, and Grafana. |
+| `distributed/deploy/config/coordinator.local.toml` | Host-running coordinator config with local metrics and Postgres defaults. |
+| `distributed/deploy/grafana/provisioning/` | Grafana datasources, dashboard provider, and alerting config. |
+| `distributed/deploy/grafana/dashboards/zisk-overview.json` | Generated dashboard JSON that Grafana loads. |
+
+Build the coordinator:
+
+```bash
+cargo build -p zisk-coordinator-server
+```
+
+Generate a local scrape token:
+
+```bash
+cd distributed/deploy/docker
+openssl rand -hex 32 > .zisk-scrape-token
+chmod 600 .zisk-scrape-token
+```
+
+Use the same token when starting the coordinator:
+
+```bash
+export ZISK_SCRAPE_TOKEN="$(cat distributed/deploy/docker/.zisk-scrape-token)"
+```
+
+:::tip
+Keep the token file and the `ZISK_SCRAPE_TOKEN` environment variable in sync.
+Prometheus and Grafana read the file. The coordinator reads either the
+environment variable or a configured token file. If they differ, Grafana and
+Prometheus will see authentication failures even when the coordinator is
+running.
+:::
+
+### Option 1: local observability stack
+
+Use this mode when the coordinator runs on your host and the observability
+support services run in Docker.
+
+Create a local Docker env file:
+
+```bash
+cd distributed/deploy/docker
+cp .env.example .env
+```
+
+Edit `.env` so Grafana and Prometheus know where to reach the host-running
+coordinator:
+
+```dotenv title="distributed/deploy/docker/.env"
+ZISK_COORDS=coord-local=host.docker.internal:19090
+ZISK_COORDINATOR_API_URL=http://host.docker.internal:19090
+ZISK_SCRAPE_TOKEN_FILE=./.zisk-scrape-token
+ZISK_POSTGRES_PASSWORD=zisk
+```
+
+`ZISK_COORDS` is the Prometheus scrape target list. The left side
+(`coord-local`) becomes the `coordinator_id` label in Prometheus. It should
+match the `--coordinator-id` used when starting the coordinator.
+
+`ZISK_COORDINATOR_API_URL` is the Grafana Infinity datasource base URL. It is
+currently single-coordinator in the local stack, so point it at the same
+coordinator you want the live JSON panels to read.
+
+Start Postgres, Prometheus, and Grafana:
+
+```bash
+docker compose -f compose.local.yaml up -d
+```
+
+Check that the support services are up:
+
+```bash
+docker compose -f compose.local.yaml ps
+```
+
+From the ZisK repository root, start the coordinator with the local
+observability config:
+
+```bash
+ZISK_SCRAPE_TOKEN="$(cat distributed/deploy/docker/.zisk-scrape-token)" \
+./target/debug/zisk-coordinator \
+  --config distributed/deploy/config/coordinator.local.toml \
+  --coordinator-id coord-local
+```
+
+The coordinator local config enables:
+
+- public gRPC API on port `15100`
+- metrics and live JSON API on port `19090`
+- worker-facing coordinator port `15051`
+- Postgres history writing to `127.0.0.1:15432`
+- automatic history migrations
+
+The local config exposes:
+
+| Component | Local endpoint |
+|---|---|
+| Coordinator gRPC API | `127.0.0.1:15100` |
+| Coordinator metrics and JSON API | `127.0.0.1:19090` |
+| Postgres history | `127.0.0.1:15432` |
+| Prometheus | `127.0.0.1:9091` |
+| Grafana | `127.0.0.1:3001` |
+
+Open:
+
+```text
+http://127.0.0.1:3001/d/zisk-dev/zisk-coordinator-v0-18
+```
+
+Before running a proof, the dashboard should already show:
+
+- coordinator availability as online
+- workers connected as zero unless you started workers
+- active proofs as zero
+- Current Proof as idle
+- empty or stale history panels if no jobs have completed
+
+After workers connect and a proof runs, Current Proof should update live while
+the job is in flight, and Recent Proof History should update when the job
+reaches a terminal state.
+
+### Option 2: full Docker stack
+
+Use this mode when you want Docker to run the coordinator and workers too.
+
+From the ZisK repository root:
+
+```bash
+cd distributed/deploy/docker
+cp .env.example .env
+```
+
+Set at least:
+
+```dotenv title="distributed/deploy/docker/.env"
+ZISK_SCRAPE_TOKEN_FILE=../config/zisk-scrape-token.example
+ZISK_POSTGRES_PASSWORD=zisk
+```
+
+Then start the stack:
+
+```bash
+docker compose -f compose.yaml up --scale worker=4
+```
+
+The full Docker stack exposes Grafana on port `3000`:
+
+```text
+http://127.0.0.1:3000/d/zisk-dev/zisk-coordinator-v0-18
+```
+
+Use this path for a quick end-to-end deployment check. Use the local
+observability stack when you need to run a coordinator binary built from your
+working tree.
+
+In the full Docker stack:
+
+| Component | Endpoint |
+|---|---|
+| Coordinator gRPC API | `127.0.0.1:15100` |
+| Coordinator metrics and JSON API | `127.0.0.1:9091` |
+| Prometheus | `127.0.0.1:9090` |
+| Grafana | `127.0.0.1:3000` |
+| Postgres | Docker network only by default |
+
+### Verify the running dashboard
+
+After Grafana is up, run the smoke check from the ZisK repository:
+
+```bash
+GRAFANA_PASSWORD=admin \
+ZISK_SCRAPE_TOKEN="$(cat distributed/deploy/docker/.zisk-scrape-token)" \
+make -C distributed/deploy/grafana smoke
+```
+
+The smoke check verifies that:
+
+- Grafana serves the expected dashboard UID.
+- Prometheus can scrape the coordinator.
+- The coordinator JSON API responds.
+- Postgres-backed history panels expose the fields the dashboard queries.
+
+If the stack uses the full Docker ports instead of the local observability
+ports, pass the URLs explicitly:
+
+```bash
+GRAFANA_URL=http://127.0.0.1:3000 \
+PROMETHEUS_URL=http://127.0.0.1:9090 \
+ZISK_COORDINATOR_API_URL=http://127.0.0.1:9091 \
+GRAFANA_PASSWORD=admin \
+ZISK_SCRAPE_TOKEN="$(cat distributed/deploy/config/zisk-scrape-token.example)" \
+make -C distributed/deploy/grafana smoke
+```
+
+For per-panel query checks:
+
+```bash
+GRAFANA_PASSWORD=admin \
+make -C distributed/deploy/grafana render
+```
+
+The default render state is idle. When a proof is in flight, use:
+
+```bash
+GRAFANA_PASSWORD=admin \
+DASHBOARD_STATE=running \
+make -C distributed/deploy/grafana render
+```
+
+Run the integration check while a proof is in flight:
+
+```bash
+GRAFANA_PASSWORD=admin \
+ZISK_SCRAPE_TOKEN="$(cat distributed/deploy/docker/.zisk-scrape-token)" \
+make -C distributed/deploy/grafana integration
+```
+
+The integration check watches a real proof run and verifies that live JSON,
+Prometheus, and Grafana's Postgres-backed panels agree.
+
+### Stop the local stack
+
+For the local observability stack:
+
+```bash
+cd distributed/deploy/docker
+docker compose -f compose.local.yaml down
+```
+
+For the full Docker stack:
+
+```bash
+cd distributed/deploy/docker
+docker compose -f compose.yaml down
+```
+
+Add `-v` only when you intentionally want to delete Grafana, Prometheus, and
+Postgres local state.
+
+## What healthy looks like
+
+For a healthy idle local stack:
+
+| Area | Expected state |
+|---|---|
+| Coordinator Availability | Online for the selected coordinator. |
+| Workers Connected | Zero or the number of workers you started. |
+| Active Proofs | Zero. |
+| Current Proof | Idle. |
+| Worker Roster | Empty if no workers are connected; otherwise connected worker rows. |
+| Recent Proof History | Previous terminal jobs, if any. |
+| Performance Trends | May be empty until enough proof completions are scraped. |
+| Infrastructure Health | No history writer drops. |
+
+For a healthy running proof:
+
+| Area | Expected state |
+|---|---|
+| Active Proofs | Greater than zero. |
+| Current Proof Phase | Moves through contribution, prove, aggregate/wrap, and execution depending on job type. |
+| Current Phase Age | Increases while the phase is active, then resets when the phase changes. |
+| Progress Update Age | Stays low while progress updates arrive. |
+| Workers Assigned | Matches the worker participation expected for the job. |
+| Proof Phase Progress | Updates after phase events are recorded. |
+| Recent Proof History | Shows the job after terminal state, with phase durations. |
+
+For a healthy completed proof:
+
+| Area | Expected state |
+|---|---|
+| Average Proof Duration | Includes the job if it succeeded and is among the last ten successes. |
+| Last Successful Proof Age | Resets near zero after a successful proof. |
+| Proof Success Rate | Updates in the 24-hour reliability window. |
+| Recent Proof History | Shows terminal state, duration, workers, program, and job ID. |
+| Program Performance Summary | Includes the job in the 24-hour program rollup. |
+
+## Filters
+
+The dashboard exposes three filters.
+
+| Filter | Meaning |
+|---|---|
+| `coordinator` | Coordinator ID from `coordinator_info`. |
+| `program` | Bounded program alias from `coordinator_program_info`. |
+| `job_id` | Full UUID, short job label, or UUID prefix for history drill-down. |
+
+Live JSON panels do not apply `job_id`. They show the selected coordinator's
+current state. Postgres-backed history panels do apply `job_id`, so you can
+paste a short label from a table and focus the historical panels on that job.
+
+## Top status
+
+The first row answers whether the deployment is alive and doing useful work.
+
+| Panel | Source | How to read it |
+|---|---|---|
+| `Coordinator Availability (now)` | Prometheus | The selected coordinator is scrapeable right now. Offline means the process, route, token, or scrape target is unhealthy. |
+| `Workers Connected (now)` | Prometheus | Number of workers currently connected to the coordinator. This is fleet attachment, not proof utilization. |
+| `Active Proofs (now)` | Prometheus | Number of non-terminal jobs known by the coordinator. Zero means idle, not failed. |
+| `Average Proof Duration (last 10 successes)` | Postgres | Mean total duration of the last ten successful proofs. This is intentionally a recent-proof view, not a 24-hour SLO. |
+| `Last Successful Proof Age (now)` | Prometheus | Time since the most recent successful proof. If this keeps growing while jobs are running, inspect reliability and history. |
+
+Start here during triage. If availability is down, the rest of the dashboard
+may be stale. If workers are zero, fix fleet attachment before looking at proof
+performance.
+
+## Current proof
+
+The Current Proof row is backed by the coordinator's live
+`/api/v1/jobs/current` endpoint. It describes only what the process is doing
+now.
+
+| Panel | How to read it |
+|---|---|
+| `Current Proof Phase (now)` | Active phase: idle, queued, contribution, prove, aggregate/wrap, execution, or unknown. |
+| `Current Proof Duration (now)` | Total elapsed age of the active proof. |
+| `Current Phase Age (now)` | Time spent in the current phase. A long value points to the phase to inspect first. |
+| `Progress Update Age (now)` | Age of the latest progress update. A high value can mean the job is stuck or progress writes are no longer arriving. |
+| `Workers Assigned (now)` | Worker count assigned to the active proof. |
+
+It is normal for this row to look idle between jobs. Use Recent Proof History
+for previous jobs.
+
+:::note
+The phase card is backed by a numeric phase code internally. Grafana string
+stat panels can mishandle null values, so the dashboard uses a code and maps it
+back to readable phase text.
+:::
+
+## Proof phase progress
+
+`Proof Phase Progress (latest jobs)` shows recent proof jobs as horizontal
+lanes. Each lane is split by phase:
+
+- Contribution
+- Prove
+- Aggregate/Wrap
+- Execution
+
+Use this panel to answer which part of the proof dominated wall-clock time for
+recent jobs. The lane label includes the short job label and total duration;
+the hover tooltip shows phase-level duration.
+
+This panel is not a chronological trend. It compares recent jobs. For trend
+questions, use Performance Trends.
+
+## Reliability
+
+Reliability panels answer whether proofs are completing and why they fail.
+
+| Panel | Source | How to read it |
+|---|---|---|
+| `Proof Success Rate (24h)` | Postgres | Terminal success fraction for jobs completed in the last 24 hours. |
+| `Proof Failures by Reason (selected range)` | Postgres | Failure counts grouped by bounded reason over the selected dashboard range. |
+| `Proof Failure Rate by Kind (5m)` | Prometheus | Live five-minute failure fraction by proof kind. This can reset after a coordinator restart. |
+| `Proof Duration Stats (24h)` | Postgres | Count, average, p50, p95, p99, and max duration by terminal outcome. |
+
+Use Postgres-backed reliability panels for incident summaries. Use Prometheus
+failure rate for live detection and alert-style behavior.
+
+## Proof performance
+
+Performance panels explain runtime and cost.
+
+| Panel | Source | How to read it |
+|---|---|---|
+| `Proof Duration Distribution (recent jobs)` | Postgres | Histogram of terminal proof durations under the selected filters. |
+| `Proof Duration Quantiles (24h)` | Postgres | p50, p95, and p99 total duration for terminal jobs in the last 24 hours. |
+| `Proof Duration by Cost (all proofs)` | Postgres | Relationship between executed cycles and total duration. X is cost in million cycles; Y is duration in minutes. |
+
+`Proof Duration by Cost (all proofs)` is a comparison plot, not a time trend.
+If many jobs have the same cycle count, the chart shows runtime variance for
+similar work. It does not prove that the same proof is getting faster or slower
+unless you compare completion timestamps in Recent Proof History.
+
+## Recent proof history
+
+`Recent Proof History` is the main drill-down table. It is backed by Postgres
+and remains useful when the coordinator is idle.
+
+| Column | Meaning |
+|---|---|
+| `Coordinator` | Coordinator instance that recorded the job. |
+| `Started`, `Completed`, `Updated` | Job lifecycle timestamps. |
+| `State` | Completed, failed, cancelled, or running state. |
+| `Current Phase` | Reconstructed current phase for running rows. |
+| `Job Age` | Total age for a running row. |
+| `Phase Age` | Age of the current phase for a running row. |
+| `Update Age` | Time since the row was last updated. |
+| `Failure Reason` | Terminal failure reason when available. |
+| `Duration` | Total proof duration. |
+| `Contribution`, `Prove`, `Aggregate`, `Execution` | Phase durations. |
+| `Steps` | Executed zkVM steps or cycles when available. |
+| `Workers` | Participant worker count. |
+| `Aggregator` | Aggregate/wrap worker when available. |
+| `Kind` | Proof type. |
+| `Program` | Bounded program alias. |
+| `Job` | Short job label. |
+| `Job ID` | Full UUID. |
+
+Use this table when you need exact job identity, worker counts, phase timings,
+or failure context.
+
+## Performance trends
+
+Performance Trends are Prometheus-backed and summarize behavior over time.
+
+| Panel | How to read it |
+|---|---|
+| `Stage Utilization by Phase (15m)` | Rolling phase workload from phase duration counters. Values are proof-seconds per wall-clock second; parallel work can push totals above one. |
+| `Executed Cycles Rate by Program (15m)` | Completed zkVM work rate by program. |
+| `Proof Duration p95 by Program (15m)` | Rolling p95 total duration by program from histogram buckets. |
+| `Phase Duration p95 by Program and Phase (15m)` | Rolling p95 phase duration by program and phase. |
+| `Program Performance Summary (24h)` | Postgres rollup with jobs, success rate, average, p95, p99, and steps per second by program. |
+
+The p95 Prometheus panels use sparse-event-safe queries because proof
+completions are not continuous like HTTP requests. If these panels are empty,
+increase the time range and check that the selected program has completed jobs
+inside the range.
+
+## Worker fleet
+
+Worker Fleet separates live worker state from diagnostics.
+
+| Panel | Source | How to read it |
+|---|---|---|
+| `Worker Heartbeat Lag by Worker` | Prometheus | Seconds since each worker heartbeat reached the coordinator. High lag means the coordinator may no longer have a fresh view of that worker. |
+| `Worker Roster` | Coordinator HTTP API | Live worker list with status, assigned program, job, phase, assigned age, and update time. |
+| `Worker Assignments by Worker` | Prometheus | Per-worker job assignment rate for load distribution checks. |
+| `Worker Error Events` | Postgres | Worker error events with timestamp, worker, program, reason, and job ID. |
+
+The worker error reason label is bounded before it reaches Prometheus. Raw
+error text belongs in Postgres history.
+
+| Reason | Meaning |
+|---|---|
+| `heartbeat_lost` | Worker heartbeat stopped arriving. |
+| `channel_closed` | Coordinator-worker channel closed. |
+| `unreachable` | Worker could not be reached. |
+| `setup_fail` | Worker failed during setup. |
+| `prove_fail` | Worker failed during prove. |
+| `agg_fail` | Worker failed during aggregate or wrap. |
+| `unknown` | Error did not map to a known bounded reason. |
+
+## Coordinator runtime
+
+Coordinator Runtime panels show process-level health.
+
+| Panel | How to read it |
+|---|---|
+| `Coordinator Availability Timeline` | Scrape state over the selected range. Red gaps mean the coordinator was unreachable. |
+| `Coordinator Restarts (selected range)` | Restart count derived from coordinator start time changes. |
+
+Use this section when current proof state looks stale, Prometheus counters
+reset, or history shows a coordinator-restarted failure reason.
+
+## Infrastructure health
+
+Infrastructure Health is collapsed by default because it is mainly for SRE and
+debugging.
+
+| Panel | How to read it |
+|---|---|
+| `gRPC Request Rate by Status` | Coordinator gRPC traffic split by method and status. |
+| `History Writer Queue and Drops` | Queue depth and dropped writes for the async Postgres history writer. |
+| `History DB Latency p95 by Operation` | p95 latency for history database operations. |
+
+Dropped history writes mean the dashboard may miss job or worker events. High
+database latency plus queue growth usually points to Postgres as the bottleneck.
+
+## Troubleshooting
+
+### The whole dashboard is empty
+
+Check these in order:
+
+1. Grafana is serving dashboard UID `zisk-dev`.
+2. Datasources with UIDs `prometheus`, `zisk-json`, and `zisk-postgres` exist.
+3. `ZISK_COORDINATOR_API_URL` points to the coordinator HTTP API.
+4. `ZISK_SCRAPE_TOKEN` matches the mounted scrape token file.
+5. Prometheus can scrape the coordinator.
+6. Postgres migrations have run.
+7. `zisk_dashboard_job_summary` returns rows after proof jobs complete.
+
+Useful checks:
+
+```bash
+curl -H "Authorization: Bearer $ZISK_SCRAPE_TOKEN" \
+  http://127.0.0.1:19090/health
+```
+
+```bash
+curl -H "Authorization: Bearer $ZISK_SCRAPE_TOKEN" \
+  http://127.0.0.1:19090/metrics | head
+```
+
+```bash
+curl -H "Authorization: Bearer $ZISK_SCRAPE_TOKEN" \
+  http://127.0.0.1:19090/api/v1/jobs/current
+```
+
+If these fail locally, fix the coordinator process, port, or token before
+debugging Grafana.
+
+### Current Proof is idle but history has jobs
+
+This is expected when no proof is running. Current Proof is live process state.
+Use Recent Proof History for previous jobs.
+
+### History is empty but live cards work
+
+The coordinator API is reachable, but history is not being written or queried.
+Check:
+
+- `[job_history] enabled = true`
+- `ZISK_COORDINATOR_DATABASE_URL`
+- Postgres migration state
+- `History Writer Queue and Drops`
+- coordinator logs for failed history writes
+
+For the local stack, verify Postgres is reachable from the host:
+
+```bash
+psql postgres://zisk:zisk@127.0.0.1:15432/zisk_history \
+  -c "select count(*) from zisk_dashboard_job_summary;"
+```
+
+If the table does not exist, migrations did not run. The local coordinator
+config has `auto_migrate = true`; check coordinator startup logs for migration
+errors.
+
+If the table exists but has no rows, run a proof job and wait for a terminal
+state. Running jobs may appear differently depending on which lifecycle events
+have been written.
+
+### Prometheus trends are empty
+
+Prometheus trend panels need scrapeable metrics and enough samples in the
+selected range. Expand the time range, check the `program` filter, and confirm
+that the coordinator emits the relevant counter or histogram.
+
+Check Prometheus directly:
+
+```bash
+curl "http://127.0.0.1:9091/api/v1/targets"
+```
+
+For the local observability stack, the coordinator target should be up and
+should point at `host.docker.internal:19090` unless you changed the env file.
+
+To check a specific metric:
+
+```bash
+curl -G "http://127.0.0.1:9091/api/v1/query" \
+  --data-urlencode 'query=coordinator_info'
+```
+
+If `coordinator_info` is empty, Prometheus is not scraping the coordinator. If
+`coordinator_info` exists but histogram panels are empty, run a proof and wait
+for completion so histogram samples exist.
+
+### Worker Roster is empty
+
+The roster should show connected workers even between jobs. If it is empty,
+check `/api/v1/workers`, the `zisk-json` datasource URL, and bearer token
+provisioning.
+
+Check the route directly:
+
+```bash
+curl -H "Authorization: Bearer $ZISK_SCRAPE_TOKEN" \
+  http://127.0.0.1:19090/api/v1/workers
+```
+
+If the route returns an empty `data` array, the coordinator has no connected
+workers. If it returns workers but Grafana is empty, check the `zisk-json`
+datasource URL and token provisioning.
+
+### Success rate looks wrong after restart
+
+Use the Postgres-backed reliability panels for incident summaries. Prometheus
+counters are process-local and can reset after a coordinator restart. Postgres
+history is the restart-resistant source for terminal jobs.
+
+The dashboard intentionally uses Postgres for:
+
+- `Proof Success Rate (24h)`
+- `Proof Failures by Reason (selected range)`
+- `Proof Duration Stats (24h)`
+- `Recent Proof History`
+
+Use Prometheus failure-rate panels for live detection, not as the final incident
+count after a restart.
+
+### A panel is present but the values look stale
+
+Check which source owns the panel:
+
+| Source | What to check |
+|---|---|
+| Live JSON | Coordinator process, route, token, `ZISK_COORDINATOR_API_URL`. |
+| Prometheus | Scrape target health, time range, counter reset, selected `program`. |
+| Postgres | History writer, migrations, DB connectivity, row timestamps. |
+
+The dashboard has annotations for coordinator scrape changes, restarts, and
+worker pool changes. Use those annotations to correlate stale values with
+process events.
+
+## Validate the dashboard
+
+After the stack is running, validate the deployed dashboard from the ZisK
+repository:
+
+```bash
+GRAFANA_PASSWORD=... ZISK_SCRAPE_TOKEN=... \
+make -C distributed/deploy/grafana smoke
+```
+
+Use the render check when you want Grafana to query each panel and report which
+ones are empty or failing:
+
+```bash
+GRAFANA_PASSWORD=... \
+make -C distributed/deploy/grafana render
+```
+
+These checks are the fastest way to distinguish a dashboard rendering problem
+from a coordinator, Prometheus, or Postgres wiring problem.
